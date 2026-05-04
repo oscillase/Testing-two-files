@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bouncing balls</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0f0f12;
+      font-family: system-ui, sans-serif;
+    }
+    .frame {
+      padding: 12px;
+      background: linear-gradient(145deg, #1a1a22, #12121a);
+      border-radius: 12px;
+      box-shadow:
+        0 20px 50px rgba(0, 0, 0, 0.45),
+        inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    canvas {
+      display: block;
+      border-radius: 8px;
+      background: #0a0a0e;
+      border: 2px solid rgba(255, 255, 255, 0.08);
+      cursor: grab;
+      touch-action: none;
+      user-select: none;
+    }
+    canvas.dragging {
+      cursor: grabbing;
+    }
+    .spawn-btn {
+      margin-top: 12px;
+      padding: 10px 22px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 8px;
+      background: linear-gradient(180deg, #2a2440, #1a1528);
+      color: #eee;
+      font: inherit;
+      font-size: 0.95rem;
+      letter-spacing: 0.02em;
+      cursor: pointer;
+    }
+    .spawn-btn:hover {
+      background: linear-gradient(180deg, #352a50, #221a36);
+      border-color: rgba(255, 255, 255, 0.28);
+    }
+    .spawn-btn:active {
+      transform: scale(0.98);
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <canvas id="c" width="540" height="540" aria-label="Bouncing balls animation"></canvas>
+    <button type="button" class="spawn-btn" id="spawn-ball">Spawn ball</button>
+  </div>
+  <script>
+    (function () {
+      const canvas = document.getElementById("c");
+      const ctx = canvas.getContext("2d");
+
+      const COLORS = [
+        "#ff4da6", /* pink */
+        "#a855f7", /* purple */
+        "#22d3ee", /* cyan */
+      ];
+
+      const W = canvas.width;
+      const H = canvas.height;
+      const pad = 2; /* inset from stroke so balls stay inside the visible border */
+      const left = pad;
+      const right = W - pad;
+      const top = pad;
+      const bottom = H - pad;
+
+      function rand(min, max) {
+        return min + Math.random() * (max - min);
+      }
+
+      function hexToRgba(hex, a) {
+        const h = hex.replace("#", "");
+        const n = parseInt(h, 16);
+        const r = (n >> 16) & 255;
+        const g = (n >> 8) & 255;
+        const bl = n & 255;
+        return `rgba(${r},${g},${bl},${a})`;
+      }
+
+      function randomPaletteColor(avoid) {
+        const choices = COLORS.filter((c) => c !== avoid);
+        const pool = choices.length ? choices : COLORS;
+        return pool[Math.floor(Math.random() * pool.length)];
+      }
+
+      function createBall(ri, vxRange, vyRange) {
+        const r = ri;
+        return {
+          x: rand(left + r, right - r),
+          y: rand(top + r, bottom - r),
+          vx:
+            rand(vxRange[0], vxRange[1]) * (Math.random() < 0.5 ? -1 : 1) || 120,
+          vy:
+            rand(vyRange[0], vyRange[1]) * (Math.random() < 0.5 ? -1 : 1) || 80,
+          r,
+          color: COLORS[Math.floor(Math.random() * COLORS.length)],
+        };
+      }
+
+      const balls = [];
+      const count = 18;
+      for (let i = 0; i < count; i++) {
+        const b = createBall(rand(14, 28), [-220, 220], [-220, 220]);
+        b.color = COLORS[i % COLORS.length];
+        balls.push(b);
+      }
+
+      const cyan = COLORS[2];
+      for (let i = 0; i < 12; i++) {
+        const b = createBall(rand(14, 28), [-220, 220], [-220, 220]);
+        b.color = cyan;
+        balls.push(b);
+      }
+
+      let dragBall = null;
+      let dragPointerId = null;
+      let dragLastX = 0;
+      let dragLastY = 0;
+      let dragLastTime = 0;
+      let dragThrowVx = 0;
+      let dragThrowVy = 0;
+      let dragLastMoveAt = 0;
+
+      const THROW_MAX_SPEED = 520;
+      const THROW_STALE_MS = 85;
+      function canvasPoint(clientX, clientY) {
+        const rect = canvas.getBoundingClientRect();
+        const sx = canvas.width / rect.width;
+        const sy = canvas.height / rect.height;
+        return {
+          x: (clientX - rect.left) * sx,
+          y: (clientY - rect.top) * sy,
+        };
+      }
+
+      function clampBallCenter(b, x, y) {
+        return {
+          x: Math.max(left + b.r, Math.min(right - b.r, x)),
+          y: Math.max(top + b.r, Math.min(bottom - b.r, y)),
+        };
+      }
+
+      function pickBallAt(mx, my) {
+        for (let i = balls.length - 1; i >= 0; i--) {
+          const b = balls[i];
+          if (Math.hypot(mx - b.x, my - b.y) <= b.r) return b;
+        }
+        return null;
+      }
+
+      function endDragThrow() {
+        if (!dragBall) return;
+        let vx = dragThrowVx;
+        let vy = dragThrowVy;
+        if (performance.now() - dragLastMoveAt > THROW_STALE_MS) {
+          vx = 0;
+          vy = 0;
+        }
+        const sp = Math.hypot(vx, vy);
+        if (sp > THROW_MAX_SPEED) {
+          const k = THROW_MAX_SPEED / sp;
+          vx *= k;
+          vy *= k;
+        }
+        dragBall.vx = vx;
+        dragBall.vy = vy;
+        dragBall = null;
+        dragPointerId = null;
+        dragThrowVx = 0;
+        dragThrowVy = 0;
+        canvas.classList.remove("dragging");
+      }
+
+      canvas.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        const { x, y } = canvasPoint(e.clientX, e.clientY);
+        const b = pickBallAt(x, y);
+        if (!b) return;
+        e.preventDefault();
+        dragBall = b;
+        dragPointerId = e.pointerId;
+        const p = clampBallCenter(b, x, y);
+        dragBall.x = p.x;
+        dragBall.y = p.y;
+        dragBall.vx = 0;
+        dragBall.vy = 0;
+        dragLastX = p.x;
+        dragLastY = p.y;
+        dragLastTime = performance.now();
+        dragLastMoveAt = dragLastTime;
+        dragThrowVx = 0;
+        dragThrowVy = 0;
+        canvas.classList.add("dragging");
+        canvas.setPointerCapture(e.pointerId);
+      });
+
+      canvas.addEventListener("pointermove", (e) => {
+        if (!dragBall || e.pointerId !== dragPointerId) return;
+        const { x, y } = canvasPoint(e.clientX, e.clientY);
+        const p = clampBallCenter(dragBall, x, y);
+        const now = performance.now();
+        let dt = (now - dragLastTime) / 1000;
+        if (dt < 0.0005) {
+          dragBall.x = p.x;
+          dragBall.y = p.y;
+          return;
+        }
+        dt = Math.max(dt, 0.001);
+        dragThrowVx = (p.x - dragLastX) / dt;
+        dragThrowVy = (p.y - dragLastY) / dt;
+        dragLastX = p.x;
+        dragLastY = p.y;
+        dragLastTime = now;
+        dragLastMoveAt = now;
+        dragBall.x = p.x;
+        dragBall.y = p.y;
+      });
+
+      canvas.addEventListener("pointerup", (e) => {
+        if (dragPointerId !== null && e.pointerId === dragPointerId) {
+          try {
+            canvas.releasePointerCapture(e.pointerId);
+          } catch (_) {}
+          endDragThrow();
+        }
+      });
+
+      canvas.addEventListener("pointercancel", (e) => {
+        if (dragPointerId !== null && e.pointerId === dragPointerId) {
+          endDragThrow();
+        }
+      });
+
+      document.getElementById("spawn-ball").addEventListener("click", () => {
+        balls.push(createBall(rand(7, 16), [-280, 280], [-280, 280]));
+      });
+
+      let last = performance.now();
+
+      function drawBorder() {
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.15)";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+      }
+
+      const RESTITUTION = 1; /* elastic */
+      const MAX_RADIUS = Math.min(W, H) * 0.09;
+
+      const pops = [];
+
+      function addBurstPops(x, y, baseR, color) {
+        pops.push({
+          x,
+          y,
+          t: 0,
+          dur: 0.4,
+          r0: baseR * 0.25,
+          intensity: 1.35,
+          color,
+        });
+        pops.push({
+          x,
+          y,
+          t: 0,
+          dur: 0.32,
+          r0: baseR * 0.45,
+          intensity: 1.1,
+          color,
+        });
+      }
+
+      function resolveBallCollisions(emitFx) {
+        for (let i = 0; i < balls.length; i++) {
+          for (let j = i + 1; j < balls.length; j++) {
+            const a = balls[i];
+            const b = balls[j];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let dist = Math.hypot(dx, dy);
+            const minDist = a.r + b.r;
+            if (dist >= minDist) continue;
+
+            if (dist < 1e-6) {
+              const angle = Math.random() * Math.PI * 2;
+              dx = Math.cos(angle);
+              dy = Math.sin(angle);
+              dist = 1;
+            }
+
+            const nx = dx / dist;
+            const ny = dy / dist;
+            const overlap = minDist - dist;
+            const dragA = a === dragBall;
+            const dragB = b === dragBall;
+            if (dragA && dragB) {
+              continue;
+            }
+            if (dragA) {
+              b.x += nx * overlap;
+              b.y += ny * overlap;
+            } else if (dragB) {
+              a.x -= nx * overlap;
+              a.y -= ny * overlap;
+            } else {
+              a.x -= nx * overlap * 0.5;
+              a.y -= ny * overlap * 0.5;
+              b.x += nx * overlap * 0.5;
+              b.y += ny * overlap * 0.5;
+            }
+
+            if (dragA || dragB) {
+              continue;
+            }
+
+            const rvx = b.vx - a.vx;
+            const rvy = b.vy - a.vy;
+            const velAlongNormal = rvx * nx + rvy * ny;
+            if (velAlongNormal >= 0) continue;
+
+            const impulse = (-(1 + RESTITUTION) * velAlongNormal) / 2;
+            a.vx -= impulse * nx;
+            a.vy -= impulse * ny;
+            b.vx += impulse * nx;
+            b.vy += impulse * ny;
+
+            if (emitFx) {
+              const speed = Math.hypot(impulse * nx, impulse * ny);
+              const intensity = Math.min(1, 0.35 + speed / 380);
+              a.color = randomPaletteColor(a.color);
+              b.color = randomPaletteColor(b.color);
+
+              const growAmt = 0.85 + intensity * 0.95;
+              a.r += growAmt;
+              b.r += growAmt;
+            }
+          }
+        }
+      }
+
+      function step(now) {
+        const dt = Math.min((now - last) / 1000, 1 / 30);
+        last = now;
+
+        for (let i = pops.length - 1; i >= 0; i--) {
+          pops[i].t += dt;
+          if (pops[i].t >= pops[i].dur) pops.splice(i, 1);
+        }
+
+        for (const b of balls) {
+          if (b === dragBall) continue;
+          b.x += b.vx * dt;
+          b.y += b.vy * dt;
+        }
+
+        for (const b of balls) {
+          if (b === dragBall) continue;
+          if (b.x - b.r <= left) {
+            b.x = left + b.r;
+            b.vx = Math.abs(b.vx);
+          } else if (b.x + b.r >= right) {
+            b.x = right - b.r;
+            b.vx = -Math.abs(b.vx);
+          }
+          if (b.y - b.r <= top) {
+            b.y = top + b.r;
+            b.vy = Math.abs(b.vy);
+          } else if (b.y + b.r >= bottom) {
+            b.y = bottom - b.r;
+            b.vy = -Math.abs(b.vy);
+          }
+        }
+
+        for (let k = 0; k < 10; k++) resolveBallCollisions(k === 0);
+
+        for (const b of balls) {
+          if (b === dragBall) continue;
+          if (b.x - b.r < left) {
+            b.x = left + b.r;
+            b.vx = Math.abs(b.vx);
+          } else if (b.x + b.r > right) {
+            b.x = right - b.r;
+            b.vx = -Math.abs(b.vx);
+          }
+          if (b.y - b.r < top) {
+            b.y = top + b.r;
+            b.vy = Math.abs(b.vy);
+          } else if (b.y + b.r > bottom) {
+            b.y = bottom - b.r;
+            b.vy = -Math.abs(b.vy);
+          }
+        }
+
+        for (let i = balls.length - 1; i >= 0; i--) {
+          const b = balls[i];
+          if (b.r >= MAX_RADIUS) {
+            if (b === dragBall) {
+              dragBall = null;
+              dragPointerId = null;
+              canvas.classList.remove("dragging");
+            }
+            addBurstPops(b.x, b.y, b.r, b.color);
+            balls.splice(i, 1);
+          }
+        }
+
+        for (const b of balls) {
+          if (b === dragBall) continue;
+          b.x = Math.max(left + b.r, Math.min(right - b.r, b.x));
+          b.y = Math.max(top + b.r, Math.min(bottom - b.r, b.y));
+        }
+
+        ctx.clearRect(0, 0, W, H);
+        drawBorder();
+
+        for (const b of balls) {
+          const drawR = b.r;
+          const g = ctx.createRadialGradient(
+            b.x - drawR * 0.35,
+            b.y - drawR * 0.35,
+            drawR * 0.1,
+            b.x,
+            b.y,
+            drawR
+          );
+          g.addColorStop(0, "#ffffff");
+          g.addColorStop(0.35, b.color);
+          g.addColorStop(1, b.color);
+
+          ctx.beginPath();
+          ctx.arc(b.x, b.y, drawR, 0, Math.PI * 2);
+          ctx.fillStyle = g;
+          ctx.fill();
+        }
+
+        for (const p of pops) {
+          const u = p.t / p.dur;
+          const expand = 110 + 55 * p.intensity;
+          const radius = p.r0 + u * expand;
+          const alpha = (1 - u) * 0.92 * p.intensity;
+          if (p.color) {
+            ctx.strokeStyle = hexToRgba(p.color, alpha * 0.75);
+            ctx.lineWidth = (1 - u) * 7 + 1.5;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+          ctx.strokeStyle = `rgba(255, 255, 255, ${alpha * 0.95})`;
+          ctx.lineWidth = (1 - u) * 5 + 1;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.strokeStyle = `rgba(255, 200, 255, ${alpha * 0.45})`;
+          ctx.lineWidth = (1 - u) * 3.5;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, radius * 0.92, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        requestAnimationFrame(step);
+      }
+
+      requestAnimationFrame(step);
+    })();
+  </script>
+</body>
+</html>
